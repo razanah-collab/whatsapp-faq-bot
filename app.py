@@ -1,67 +1,57 @@
 import os
-import requests
-from fastapi import FastAPI, Request
+import httpx
+from fastapi import HTTPException
 from fastapi.responses import PlainTextResponse
 
-app = FastAPI()
-
-VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "razanah_verify_123")
+META_VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "razanah_verify_123")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
-PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "1561541170368547")
-FALLBACK = "عذراً، لم أجد إجابة مناسبة لسؤالك."
-
-
-@app.get("/")
-def health():
-    return {"status": "ok"}
+META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "1561541170368547")
+GRAPH_API_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0")
 
 
 @app.get("/meta-webhook")
-def verify_meta_webhook(
-    hub_mode: str = "",
-    hub_verify_token: str = "",
-    hub_challenge: str = "",
-):
-    if hub_mode == "subscribe" and hub_verify_token == VERIFY_TOKEN:
-        return PlainTextResponse(content=hub_challenge, status_code=200)
-    return PlainTextResponse(content="Forbidden", status_code=403)
-
-
-def send_whatsapp_reply(to_number: str, text: str) -> None:
-    if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
-        print("Missing WHATSAPP_TOKEN or META_PHONE_NUMBER_ID")
-        return
-
-    url = f"https://graph.facebook.com/v25.0/{PHONE_NUMBER_ID}/messages"
-    headers = {
-        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": to_number,
-        "type": "text",
-        "text": {"body": text},
-    }
-    try:
-        res = requests.post(url, headers=headers, json=payload, timeout=15)
-        print("Meta send status:", res.status_code, res.text)
-    except Exception as exc:
-        print("Meta send error:", exc)
+def verify_meta_webhook(request: Request):
+    params = request.query_params
+    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == META_VERIFY_TOKEN:
+        return PlainTextResponse(content=params.get("hub.challenge", ""), status_code=200)
+    raise HTTPException(status_code=403, detail="Verification failed")
 
 
 @app.post("/meta-webhook")
 async def meta_webhook(request: Request):
-    data = await request.json()
-    for entry in data.get("entry", []):
-        for change in entry.get("changes", []):
-            value = change.get("value", {})
-            for msg in value.get("messages", []):
-                if msg.get("type") == "text":
+    payload = await request.json()
+    try:
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                for msg in value.get("messages", []):
+                    if msg.get("type") != "text":
+                        continue
+
                     sender = msg.get("from")
-                    body = msg.get("text", {}).get("body", "")
-                    # اربطيها بدالة البحث في SQLite/Whoosh الموجودة في مشروعك:
-                    answer = find_answer(body, faq_index, faq_parser) or FALLBACK
-                    if sender:
-                        send_whatsapp_reply(sender, answer)
-    return {"status": "received"}
+                    user_text = msg.get("text", {}).get("body", "")
+                    if not sender or not user_text:
+                        continue
+
+                    # طابقي اسم الدالة/المتغيرات مع ما هو معرّف أعلى app.py لديكِ
+                    answer = find_answer(user_text, faq_index, faq_parser) or FALLBACK_REPLY
+
+                    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{META_PHONE_NUMBER_ID}/messages"
+                    headers = {
+                        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+                        "Content-Type": "application/json",
+                    }
+                    body = {
+                        "messaging_product": "whatsapp",
+                        "to": sender,
+                        "type": "text",
+                        "text": {"body": answer},
+                    }
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        res = await client.post(url, headers=headers, json=body)
+                        res.raise_for_status()
+    except Exception as e:
+        print(f"META_WEBHOOK_ERROR: {e}")
+        return {"status": "error", "detail": str(e)}
+
+    return {"status": "ok"}
