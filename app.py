@@ -20,8 +20,16 @@ FALLBACK_REPLY = (
 
 META_VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "razanah_verify_123")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
-META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "1561541170368547")
+META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "")
 GRAPH_API_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0").strip() or "v21.0"
+
+print(
+    f"ENV CHECK: verify={bool(META_VERIFY_TOKEN)} "
+    f"token={bool(WHATSAPP_TOKEN)} phone_id={bool(META_PHONE_NUMBER_ID)} "
+    f"graph={GRAPH_API_VERSION}"
+)
+if not WHATSAPP_TOKEN or not META_PHONE_NUMBER_ID:
+    print("WARNING: Missing WHATSAPP_TOKEN or META_PHONE_NUMBER_ID")
 
 DEFAULT_FAQS = [
     (
@@ -72,6 +80,7 @@ def build_whoosh_index(rows):
 
 faq_rows = init_db()
 faq_index, faq_parser = build_whoosh_index(faq_rows)
+print(f"DB READY: {len(faq_rows)} faqs, index at {INDEX_DIR}")
 
 
 def find_answer(query: str, ix, parser):
@@ -93,6 +102,20 @@ def find_answer(query: str, ix, parser):
 @app.get("/")
 def health_check():
     return {"status": "ok", "faqs_count": len(faq_rows)}
+
+
+@app.get("/debug")
+def debug():
+    return {
+        "db_count": len(faq_rows),
+        "whoosh_exists": INDEX_DIR.exists(),
+        "env": {
+            "verify": bool(META_VERIFY_TOKEN),
+            "token": bool(WHATSAPP_TOKEN),
+            "phone_id": META_PHONE_NUMBER_ID,
+            "graph": GRAPH_API_VERSION,
+        },
+    }
 
 
 @app.post("/whatsapp-webhook")
@@ -121,21 +144,33 @@ def verify_meta_webhook(request: Request):
 
 @app.post("/meta-webhook")
 async def meta_webhook(request: Request):
-    payload = await request.json()
+    print("META_WEBHOOK_RECEIVED")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        print(f"META_WEBHOOK_ERROR: invalid json {exc}")
+        return {"status": "ignored"}
+
+    print(f"META_WEBHOOK_PAYLOAD: {payload}")
+
     try:
         entry = payload["entry"][0]
         change = entry["changes"][0]
         value = change["value"]
         messages = value.get("messages")
         if not messages:
+            print("META_WEBHOOK: no messages (status event)")
             return {"status": "ignored"}
 
         msg = messages[0]
         if msg.get("type") != "text":
+            print(f"META_WEBHOOK: unsupported type {msg.get('type')}")
             return {"status": "unsupported_type"}
 
         sender = msg["from"]
         user_text = msg["text"]["body"]
+        print(f"META_WEBHOOK: from={sender} text={user_text!r}")
+
         answer = find_answer(user_text, faq_index, faq_parser) or FALLBACK_REPLY
 
         url = (
@@ -154,8 +189,8 @@ async def meta_webhook(request: Request):
         }
         async with httpx.AsyncClient(timeout=15.0) as client:
             res = await client.post(url, headers=headers, json=body)
+            print(f"META_WEBHOOK_SENT: {res.status_code} {res.text}")
             if res.status_code >= 400:
-                print(f"META_WEBHOOK_ERROR: {res.status_code} {res.text}")
                 return {"status": "error", "detail": res.text}
     except Exception as exc:
         print(f"META_WEBHOOK_ERROR: {exc}")
