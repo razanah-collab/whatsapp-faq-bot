@@ -1,25 +1,98 @@
 import os
+import sqlite3
+import tempfile
+from pathlib import Path
+
 import httpx
-from fastapi import HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, Form, Request, HTTPException
+from fastapi.responses import PlainTextResponse, Response
+from whoosh import index
+from whoosh.fields import Schema, TEXT, ID
+from whoosh.qparser import MultifieldParser
+
+app = FastAPI(title="University WhatsApp FAQ Bot")
+
+DB_PATH = Path(tempfile.gettempdir()) / "faq.db"
+INDEX_DIR = Path(tempfile.gettempdir()) / "whoosh_index"
+FALLBACK_REPLY = "عذراً، لم أجد إجابة دقيقة لسؤالك. جرّبي السؤال عن المنح، التسجيل، أو الرسوم."
 
 META_VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "razanah_verify_123")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "1561541170368547")
 GRAPH_API_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0")
 
+DEFAULT_FAQS = [
+    ("هل يوجد منح؟", "نعم، تتوفر منح تفوق دراسي ومنح اجتماعية حسب المعدل والظروف، ويمكن مراجعة عمادة شؤون الطلبة."),
+    ("كيف أسجل المواد؟", "يتم تسجيل المواد إلكترونياً عبر البوابة الأكاديمية خلال فترة السحب والإضافة."),
+    ("ما هي مواعيد الدوام؟", "الدوام الرسمي من الأحد إلى الخميس من الساعة 8:00 صباحاً حتى 3:00 مساءً."),
+]
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS faqs (id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT, answer TEXT)"
+    )
+    count = cur.execute("SELECT COUNT(*) FROM faqs").fetchone()[0]
+    if count == 0:
+        cur.executemany("INSERT INTO faqs (question, answer) VALUES (?, ?)", DEFAULT_FAQS)
+        conn.commit()
+    rows = cur.execute("SELECT id, question, answer FROM faqs").fetchall()
+    conn.close()
+    return rows
+
+
+def build_whoosh_index(rows):
+    INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    schema = Schema(id=ID(stored=True), question=TEXT(stored=True), answer=TEXT(stored=True))
+    ix = index.create_in(str(INDEX_DIR), schema)
+    writer = ix.writer()
+    for row_id, question, answer in rows:
+        writer.add_document(id=str(row_id), question=question, answer=answer)
+    writer.commit()
+    parser = MultifieldParser(["question", "answer"], schema=schema)
+    return ix, parser
+
+
+faq_rows = init_db()
+faq_index, faq_parser = build_whoosh_index(faq_rows)
+
+
+def find_answer(query: str, ix, parser):
+    text = (query or "").strip()
+    if not text:
+        return None
+    if "منح" in text or "منحة" in text or "scholarship" in text.lower():
+        for _, q, a in faq_rows:
+            if "منح" in q or "منحة" in q:
+                return a
+    with ix.searcher() as searcher:
+        q = parser.parse(text)
+        results = searcher.search(q, limit=1)
+        if results:
+            return results[0]["answer"]
+    return None
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "faqs_count": len(faq_rows)}
+
+
+@app.post("/whatsapp-webhook")
+def whatsapp_webhook(Body: str = Form(...), From: str = Form(...)):
+    _ = From
+    answer = find_answer(Body, faq_index, faq_parser) or FALLBACK_REPLY
+    xml = f'<?xml version="1.0" encoding="UTF-8"?><Response><Message>{answer}</Message></Response>'
+    return Response(content=xml, media_type="application/xml")
+
 
 @app.get("/meta-webhook")
 def verify_meta_webhook(request: Request):
     params = request.query_params
-    if (
-        params.get("hub.mode") == "subscribe"
-        and params.get("hub.verify_token") == META_VERIFY_TOKEN
-    ):
-        return PlainTextResponse(
-            content=params.get("hub.challenge", ""),
-            status_code=200,
-        )
+    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == META_VERIFY_TOKEN:
+        return PlainTextResponse(content=params.get("hub.challenge", ""), status_code=200)
     raise HTTPException(status_code=403, detail="Verification failed")
 
 
@@ -39,15 +112,9 @@ async def meta_webhook(request: Request):
                     if not sender or not user_text:
                         continue
 
-                    answer = (
-                        find_answer(user_text, faq_index, faq_parser)
-                        or FALLBACK_REPLY
-                    )
+                    answer = find_answer(user_text, faq_index, faq_parser) or FALLBACK_REPLY
 
-                    url = (
-                        f"https://graph.facebook.com/{GRAPH_API_VERSION}/"
-                        f"{META_PHONE_NUMBER_ID}/messages"
-                    )
+                    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{META_PHONE_NUMBER_ID}/messages"
                     headers = {
                         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
                         "Content-Type": "application/json",
