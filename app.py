@@ -4,27 +4,38 @@ import tempfile
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Form, Request, HTTPException
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 from whoosh import index
-from whoosh.fields import Schema, TEXT, ID
+from whoosh.fields import ID, TEXT, Schema
 from whoosh.qparser import MultifieldParser
 
 app = FastAPI(title="University WhatsApp FAQ Bot")
 
 DB_PATH = Path(tempfile.gettempdir()) / "faq.db"
 INDEX_DIR = Path(tempfile.gettempdir()) / "whoosh_index"
-FALLBACK_REPLY = "عذراً، لم أجد إجابة دقيقة لسؤالك. جرّبي السؤال عن المنح، التسجيل، أو الرسوم."
+FALLBACK_REPLY = (
+    "عذراً، لم أجد إجابة دقيقة لسؤالك. جرّبي السؤال عن المنح، التسجيل، أو الرسوم."
+)
 
 META_VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "razanah_verify_123")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 META_PHONE_NUMBER_ID = os.getenv("META_PHONE_NUMBER_ID", "1561541170368547")
-GRAPH_API_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0")
+GRAPH_API_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0").strip() or "v21.0"
 
 DEFAULT_FAQS = [
-    ("هل يوجد منح؟", "نعم، تتوفر منح تفوق دراسي ومنح اجتماعية حسب المعدل والظروف، ويمكن مراجعة عمادة شؤون الطلبة."),
-    ("كيف أسجل المواد؟", "يتم تسجيل المواد إلكترونياً عبر البوابة الأكاديمية خلال فترة السحب والإضافة."),
-    ("ما هي مواعيد الدوام؟", "الدوام الرسمي من الأحد إلى الخميس من الساعة 8:00 صباحاً حتى 3:00 مساءً."),
+    (
+        "هل يوجد منح؟",
+        "نعم، تتوفر منح تفوق دراسي ومنح اجتماعية حسب المعدل والظروف، ويمكن مراجعة عمادة شؤون الطلبة.",
+    ),
+    (
+        "كيف أسجل المواد؟",
+        "يتم تسجيل المواد إلكترونياً عبر البوابة الأكاديمية خلال فترة السحب والإضافة.",
+    ),
+    (
+        "ما هي مواعيد الدوام؟",
+        "الدوام الرسمي من الأحد إلى الخميس من الساعة 8:00 صباحاً حتى 3:00 مساءً.",
+    ),
 ]
 
 
@@ -36,7 +47,9 @@ def init_db():
     )
     count = cur.execute("SELECT COUNT(*) FROM faqs").fetchone()[0]
     if count == 0:
-        cur.executemany("INSERT INTO faqs (question, answer) VALUES (?, ?)", DEFAULT_FAQS)
+        cur.executemany(
+            "INSERT INTO faqs (question, answer) VALUES (?, ?)", DEFAULT_FAQS
+        )
         conn.commit()
     rows = cur.execute("SELECT id, question, answer FROM faqs").fetchall()
     conn.close()
@@ -45,7 +58,9 @@ def init_db():
 
 def build_whoosh_index(rows):
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    schema = Schema(id=ID(stored=True), question=TEXT(stored=True), answer=TEXT(stored=True))
+    schema = Schema(
+        id=ID(stored=True), question=TEXT(stored=True), answer=TEXT(stored=True)
+    )
     ix = index.create_in(str(INDEX_DIR), schema)
     writer = ix.writer()
     for row_id, question, answer in rows:
@@ -84,15 +99,23 @@ def health_check():
 def whatsapp_webhook(Body: str = Form(...), From: str = Form(...)):
     _ = From
     answer = find_answer(Body, faq_index, faq_parser) or FALLBACK_REPLY
-    xml = f'<?xml version="1.0" encoding="UTF-8"?><Response><Message>{answer}</Message></Response>'
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<Response><Message>{answer}</Message></Response>"
+    )
     return Response(content=xml, media_type="application/xml")
 
 
 @app.get("/meta-webhook")
 def verify_meta_webhook(request: Request):
     params = request.query_params
-    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == META_VERIFY_TOKEN:
-        return PlainTextResponse(content=params.get("hub.challenge", ""), status_code=200)
+    if (
+        params.get("hub.mode") == "subscribe"
+        and params.get("hub.verify_token") == META_VERIFY_TOKEN
+    ):
+        return PlainTextResponse(
+            content=params.get("hub.challenge", ""), status_code=200
+        )
     raise HTTPException(status_code=403, detail="Verification failed")
 
 
@@ -100,34 +123,40 @@ def verify_meta_webhook(request: Request):
 async def meta_webhook(request: Request):
     payload = await request.json()
     try:
-        for entry in payload.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                for msg in value.get("messages", []):
-                    if msg.get("type") != "text":
-                        continue
+        entry = payload["entry"][0]
+        change = entry["changes"][0]
+        value = change["value"]
+        messages = value.get("messages")
+        if not messages:
+            return {"status": "ignored"}
 
-                    sender = msg.get("from")
-                    user_text = msg.get("text", {}).get("body", "")
-                    if not sender or not user_text:
-                        continue
+        msg = messages[0]
+        if msg.get("type") != "text":
+            return {"status": "unsupported_type"}
 
-                    answer = find_answer(user_text, faq_index, faq_parser) or FALLBACK_REPLY
+        sender = msg["from"]
+        user_text = msg["text"]["body"]
+        answer = find_answer(user_text, faq_index, faq_parser) or FALLBACK_REPLY
 
-                    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{META_PHONE_NUMBER_ID}/messages"
-                    headers = {
-                        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-                        "Content-Type": "application/json",
-                    }
-                    body = {
-                        "messaging_product": "whatsapp",
-                        "to": sender,
-                        "type": "text",
-                        "text": {"body": answer},
-                    }
-                    async with httpx.AsyncClient(timeout=15.0) as client:
-                        res = await client.post(url, headers=headers, json=body)
-                        res.raise_for_status()
+        url = (
+            f"https://graph.facebook.com/{GRAPH_API_VERSION}/"
+            f"{META_PHONE_NUMBER_ID}/messages"
+        )
+        headers = {
+            "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "messaging_product": "whatsapp",
+            "to": sender,
+            "type": "text",
+            "text": {"body": answer},
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            res = await client.post(url, headers=headers, json=body)
+            if res.status_code >= 400:
+                print(f"META_WEBHOOK_ERROR: {res.status_code} {res.text}")
+                return {"status": "error", "detail": res.text}
     except Exception as exc:
         print(f"META_WEBHOOK_ERROR: {exc}")
         return {"status": "error", "detail": str(exc)}
