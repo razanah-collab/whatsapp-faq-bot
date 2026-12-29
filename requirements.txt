@@ -1,6 +1,5 @@
-httpx
 fastapi
 uvicorn
-twilio
+httpx
 python-multipart
 whoosh
